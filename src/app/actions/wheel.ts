@@ -143,23 +143,22 @@ export async function performSpin(
   const supabase = await createClient()
   const adminClient = createAdminClient()
 
-  const { data: { user } } = await supabase.auth.getUser()
+  // Independent reads run in parallel (was sequential round-trips)
+  const [{ data: { user } }, { data: period }, { data: attendance }] = await Promise.all([
+    supabase.auth.getUser(),
+    supabase
+      .from('periods')
+      .select('id, class_id, subject_id, date')
+      .eq('id', periodId)
+      .single(),
+    supabase
+      .from('attendance')
+      .select('student_id, students(id, name, roll_number)')
+      .eq('period_id', periodId)
+      .eq('status', 'Present'),
+  ])
   if (!user) return { error: 'Not authenticated' }
-
-  // Get period
-  const { data: period } = await supabase
-    .from('periods')
-    .select('id, class_id, subject_id, date')
-    .eq('id', periodId)
-    .single()
   if (!period) return { error: 'Period not found' }
-
-  // Get present students (excluding hard-excluded ones)
-  const { data: attendance } = await supabase
-    .from('attendance')
-    .select('student_id, students(id, name, roll_number)')
-    .eq('period_id', periodId)
-    .eq('status', 'Present')
   if (!attendance) return { error: 'Could not load attendance' }
 
   let pool = (attendance as any[])
@@ -173,33 +172,50 @@ export async function performSpin(
   if (pool.length === 0) return { error: 'No eligible students in pool' }
   if (pool.length < 2) return { error: 'Need at least 2 present students to spin' }
 
-  // ── Ensure session exists ──────────────────────────────────────────────────
-  let activeSessionId = sessionId
-  if (!activeSessionId) {
-    const { data: newSession, error: sErr } = await adminClient
-      .from('wheel_sessions')
-      .insert({
-        period_id: periodId,
-        class_id: (period as any).class_id,
-        subject_id: (period as any).subject_id ?? null,
-        date: (period as any).date,
-        teacher_id: user.id,
-        fairness_mode: fairnessMode,
-      } as any)
-      .select('id')
-      .single()
-    if (sErr || !newSession) return { error: 'Could not create wheel session' }
-    activeSessionId = (newSession as any).id
-  }
-
-  // ── Load weights ───────────────────────────────────────────────────────────
+  // ── Session + weights + counts: all independent → one parallel batch ───────
   const studentIds = pool.map((s) => s.id)
-  const { data: weightRows } = await adminClient
-    .from('student_fair_weights')
-    .select('*')
-    .eq('class_id', (period as any).class_id)
-    .eq('subject_id', (period as any).subject_id ?? 0)
-    .in('student_id', studentIds)
+  const sessionPromise = sessionId
+    ? Promise.resolve({ id: sessionId as number, isNew: false, failed: false })
+    : Promise.resolve(
+        adminClient
+          .from('wheel_sessions')
+          .insert({
+            period_id: periodId,
+            class_id: (period as any).class_id,
+            subject_id: (period as any).subject_id ?? null,
+            date: (period as any).date,
+            teacher_id: user.id,
+            fairness_mode: fairnessMode,
+          } as any)
+          .select('id')
+          .single()
+      ).then(({ data, error }: any) => ({ id: data?.id as number, isNew: true, failed: !!error || !data }))
+
+  const [sess, { data: weightRows }, spinCountRes, sessionPicksRes] = await Promise.all([
+    sessionPromise,
+    adminClient
+      .from('student_fair_weights')
+      .select('*')
+      .eq('class_id', (period as any).class_id)
+      .eq('subject_id', (period as any).subject_id ?? 0)
+      .in('student_id', studentIds),
+    sessionId
+      ? adminClient
+          .from('wheel_spins')
+          .select('id', { count: 'exact', head: true })
+          .eq('session_id', sessionId)
+      : Promise.resolve({ count: 0 } as any),
+    sessionId && fairnessMode === 'roundrobin'
+      ? adminClient
+          .from('wheel_spins')
+          .select('winner_student_id')
+          .eq('session_id', sessionId)
+          .eq('undone', false)
+      : Promise.resolve({ data: [] } as any),
+  ])
+  if (sess.failed) return { error: 'Could not create wheel session' }
+  const activeSessionId = sess.id
+  const spinCount: number = (spinCountRes as any).count ?? 0
 
   const weightMap = new Map<number, number>()
   for (const row of (weightRows ?? []) as any[]) {
@@ -212,11 +228,7 @@ export async function performSpin(
 
   // ── Round-robin: exclude already-picked-this-session students ──────────────
   if (fairnessMode === 'roundrobin') {
-    const { data: sessionPicks } = await adminClient
-      .from('wheel_spins')
-      .select('winner_student_id')
-      .eq('session_id', activeSessionId)
-      .eq('undone', false)
+    const sessionPicks = (sessionPicksRes as any).data
 
     const pickedThisSession = new Set((sessionPicks ?? []).map((p: any) => p.winner_student_id))
     const eligible = pool.filter((s) => !pickedThisSession.has(s.id))
@@ -241,56 +253,56 @@ export async function performSpin(
   const winnerIndex = weightedRandomPick(weights)
   const winner = pool[winnerIndex]
 
-  // ── Update weights for all students in pool ────────────────────────────────
-  if (fairnessMode === 'smart') {
-    // Load all present students (not just pool) for weight updates
-    const allPresentIds = (attendance as any[]).map((a: any) => a.student_id as number)
-    for (const sid of allPresentIds) {
-      if (hardExcludedIds.includes(sid)) continue
-      const cur = weightMap.get(sid) ?? W0
-      let next: number
-      if (sid === winner.id) {
-        next = Math.max(W_MIN, cur * P)
-      } else {
-        next = cur + (W0 - cur) * R
-        next = Math.min(W0, next)
-      }
+  // ── Build ONE batched weight upsert (was N sequential awaits) ──────────────
+  const rowByStudent = new Map<number, any>()
+  for (const r of (weightRows ?? []) as any[]) rowByStudent.set(r.student_id, r)
 
-      await adminClient
-        .from('student_fair_weights')
-        .upsert({
+  let weightsUpsert: PromiseLike<any> = Promise.resolve(null)
+  if (fairnessMode === 'smart') {
+    const nowIso = new Date().toISOString()
+    const allPresentIds = (attendance as any[]).map((a: any) => a.student_id as number)
+    const rows = allPresentIds
+      .filter((sid) => !hardExcludedIds.includes(sid))
+      .map((sid) => {
+        const cur = weightMap.get(sid) ?? W0
+        const prev = rowByStudent.get(sid)
+        const isWinner = sid === winner.id
+        const next = isWinner
+          ? Math.max(W_MIN, cur * P)
+          : Math.min(W0, cur + (W0 - cur) * R)
+        return {
           student_id: sid,
           class_id: (period as any).class_id,
           subject_id: (period as any).subject_id ?? 0,
           weight: next,
-          last_picked_at: sid === winner.id ? new Date().toISOString() : undefined,
-          pick_count: sid === winner.id
-            ? (((weightRows ?? []).find((r: any) => r.student_id === sid) as any)?.pick_count ?? 0) + 1
-            : ((weightRows ?? []).find((r: any) => r.student_id === sid) as any)?.pick_count ?? 0,
-        } as any, { onConflict: 'student_id,class_id,subject_id' })
+          last_picked_at: isWinner ? nowIso : (prev?.last_picked_at ?? null),
+          pick_count: (prev?.pick_count ?? 0) + (isWinner ? 1 : 0),
+        }
+      })
+    if (rows.length > 0) {
+      weightsUpsert = adminClient
+        .from('student_fair_weights')
+        .upsert(rows as any, { onConflict: 'student_id,class_id,subject_id' })
     }
   }
 
-  // ── Get spin count for this session ───────────────────────────────────────
-  const { count: spinCount } = await adminClient
-    .from('wheel_spins')
-    .select('id', { count: 'exact', head: true })
-    .eq('session_id', activeSessionId)
-
-  // ── Persist spin ───────────────────────────────────────────────────────────
-  const { data: spinRow, error: spinErr } = await adminClient
-    .from('wheel_spins')
-    .insert({
-      session_id: activeSessionId,
-      spin_no: (spinCount ?? 0) + 1,
-      winner_student_id: winner.id,
-      candidate_ids: pool.map((s) => s.id),
-      weights_snapshot: weightsSnapshot,
-      undone: false,
-      teacher_id: user.id,
-    } as any)
-    .select('id')
-    .single()
+  // ── Persist spin + weights concurrently ────────────────────────────────────
+  const [{ data: spinRow, error: spinErr }] = await Promise.all([
+    adminClient
+      .from('wheel_spins')
+      .insert({
+        session_id: activeSessionId,
+        spin_no: spinCount + 1,
+        winner_student_id: winner.id,
+        candidate_ids: pool.map((s) => s.id),
+        weights_snapshot: weightsSnapshot,
+        undone: false,
+        teacher_id: user.id,
+      } as any)
+      .select('id')
+      .single(),
+    weightsUpsert,
+  ])
 
   if (spinErr || !spinRow) return { error: 'Could not save spin result' }
 
@@ -305,7 +317,7 @@ export async function performSpin(
     spinId: (spinRow as any).id,
     sessionId: activeSessionId,
     animationSeed: seedArr[0],
-    spinNo: (spinCount ?? 0) + 1,
+    spinNo: spinCount + 1,
   }
 }
 
@@ -328,22 +340,21 @@ export async function undoSpin(spinId: number) {
   const snapshot = (spin as any).weights_snapshot as Record<number, number>
   const { class_id, subject_id } = (spin as any).wheel_sessions
 
-  for (const [sidStr, weight] of Object.entries(snapshot)) {
-    await adminClient
-      .from('student_fair_weights')
-      .upsert({
-        student_id: parseInt(sidStr),
-        class_id,
-        subject_id: subject_id ?? 0,
-        weight,
-      } as any, { onConflict: 'student_id,class_id,subject_id' })
-  }
+  const restoreRows = Object.entries(snapshot).map(([sidStr, weight]) => ({
+    student_id: parseInt(sidStr),
+    class_id,
+    subject_id: subject_id ?? 0,
+    weight,
+  }))
 
-  // Mark spin as undone
-  await adminClient
-    .from('wheel_spins')
-    .update({ undone: true } as any)
-    .eq('id', spinId)
+  await Promise.all([
+    restoreRows.length > 0
+      ? adminClient
+          .from('student_fair_weights')
+          .upsert(restoreRows as any, { onConflict: 'student_id,class_id,subject_id' })
+      : Promise.resolve(null),
+    adminClient.from('wheel_spins').update({ undone: true } as any).eq('id', spinId),
+  ])
 
   return { success: true }
 }

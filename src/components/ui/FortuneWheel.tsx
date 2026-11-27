@@ -175,7 +175,91 @@ export function FortuneWheel({ periodId, presentStudents, weights: _weights, onC
     } catch { /* ignore */ }
   }, [soundOn, getAudioCtx])
 
-  // ─── DRAW WHEEL — called directly (no React state in hot path) ───────────────
+  // ─── DRAW WHEEL ──────────────────────────────────────────────────────────────
+  // PERF: the heavy static layer (segments, gradients, labels, rim, hub) is
+  // rendered ONCE into an offscreen canvas and cached. Each animation frame only
+  // blits it rotated (a single drawImage) and redraws lights + ticker without
+  // any shadowBlur. This removes ~hundreds of gradient/shadow/text ops per frame.
+  const staticCacheRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null)
+
+  const buildStaticLayer = (
+    pool: WheelStudent[], px: number, winnerIndex: number | null, isResult: boolean, showNamesFlag: boolean,
+  ) => {
+    const off = document.createElement('canvas')
+    off.width = px; off.height = px
+    const ctx = off.getContext('2d')!
+    const size = px
+    const cx = size / 2, cy = size / 2
+    const radius = (size / 2) * 0.90 * 0.94
+    const outerRadius = (size / 2) * 0.90
+    const sliceAngle = (2 * Math.PI) / pool.length
+
+    // Rim backdrop
+    ctx.beginPath(); ctx.arc(cx, cy, outerRadius + 10 * (size / 800), 0, Math.PI * 2)
+    ctx.fillStyle = '#11112a'; ctx.fill()
+
+    pool.forEach((student, i) => {
+      const startAngle = i * sliceAngle - Math.PI / 2
+      const endAngle = startAngle + sliceAngle
+      const color = PALETTE[i % PALETTE.length]
+      const isWinner = isResult && winnerIndex === i
+
+      ctx.beginPath(); ctx.moveTo(cx, cy)
+      ctx.arc(cx, cy, radius, startAngle, endAngle); ctx.closePath()
+
+      if (isResult && !isWinner) {
+        ctx.globalAlpha = 0.35
+        ctx.fillStyle = shadeColor(color, -60)
+        ctx.fill()
+        ctx.globalAlpha = 1
+      } else {
+        const midA = startAngle + sliceAngle / 2
+        const grad = ctx.createLinearGradient(
+          cx + Math.cos(midA) * radius * 0.25, cy + Math.sin(midA) * radius * 0.25,
+          cx + Math.cos(midA) * radius,         cy + Math.sin(midA) * radius,
+        )
+        grad.addColorStop(0, color)
+        grad.addColorStop(1, shadeColor(color, -30))
+        ctx.fillStyle = grad
+        ctx.fill()
+      }
+      ctx.strokeStyle = isWinner ? '#fff' : 'rgba(255,255,255,0.25)'
+      ctx.lineWidth = isWinner ? 3 : 1
+      ctx.stroke()
+
+      const labelAngle = startAngle + sliceAngle / 2
+      ctx.save()
+      ctx.translate(cx + Math.cos(labelAngle) * radius * 0.66, cy + Math.sin(labelAngle) * radius * 0.66)
+      ctx.rotate(labelAngle + Math.PI / 2)
+      if (isResult && !isWinner) ctx.globalAlpha = 0.25
+      const fs = pool.length <= 20
+        ? Math.max(10, Math.min(18, (radius * 0.28) / Math.sqrt(pool.length)))
+        : Math.max(7, Math.min(12, (radius * 0.22) / Math.sqrt(pool.length)))
+      ctx.font = `bold ${fs}px Inter,system-ui,sans-serif`
+      ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
+      if (showNamesFlag && pool.length <= 30) {
+        ctx.fillText(student.roll_number, 0, -fs * 0.65)
+        ctx.font = `${Math.max(6, fs * 0.72)}px Inter,system-ui,sans-serif`
+        ctx.fillText(student.name.split(' ')[0], 0, fs * 0.75)
+      } else {
+        ctx.fillText(student.roll_number, 0, 0)
+      }
+      ctx.restore()
+    })
+
+    // Rim ring
+    const rimGrad = ctx.createRadialGradient(cx, cy, radius * 0.9, cx, cy, outerRadius + 14)
+    rimGrad.addColorStop(0, 'rgba(20,20,60,0)')
+    rimGrad.addColorStop(0.55, 'rgba(20,20,70,0.88)')
+    rimGrad.addColorStop(1, 'rgba(5,5,25,0.98)')
+    ctx.beginPath()
+    ctx.arc(cx, cy, outerRadius + 14, 0, Math.PI * 2)
+    ctx.arc(cx, cy, radius * 0.91, 0, Math.PI * 2, true)
+    ctx.fillStyle = rimGrad; ctx.fill()
+
+    return off
+  }
+
   const drawWheel = useCallback((
     angle: number,
     pool: WheelStudent[],
@@ -194,148 +278,67 @@ export function FortuneWheel({ periodId, presentStudents, weights: _weights, onC
     const dpr = window.devicePixelRatio || 1
     const size = canvas.clientWidth
     if (size === 0) return
-    if (canvas.width !== size * dpr || canvas.height !== size * dpr) {
-      canvas.width = size * dpr
-      canvas.height = size * dpr
-    }
+    const px = Math.round(size * dpr)
+    if (canvas.width !== px || canvas.height !== px) { canvas.width = px; canvas.height = px }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, size, size)
+
+    // Cached static layer (rebuilt only when inputs change)
+    const key = `${px}|${pool.map(s => s.id).join(',')}|${showNamesFlag}|${isResult ? winnerIndex : -1}`
+    let cache = staticCacheRef.current
+    if (!cache || cache.key !== key) {
+      cache = { key, canvas: buildStaticLayer(pool, px, winnerIndex, isResult, showNamesFlag) }
+      staticCacheRef.current = cache
+    }
 
     const cx = size / 2, cy = size / 2
     const outerRadius = (size / 2) * 0.90 * idlePulse
-    const radius = outerRadius * 0.94
-    const sliceAngle = (2 * Math.PI) / pool.length
 
-    ctx.clearRect(0, 0, size, size)
-
-    // ── Rim shadow / glow
+    // One blit: rotated + pulse-scaled
     ctx.save()
-    ctx.shadowColor = 'rgba(100,100,255,0.3)'
-    ctx.shadowBlur = 32
-    ctx.beginPath(); ctx.arc(cx, cy, outerRadius + 10, 0, Math.PI * 2)
-    ctx.fillStyle = '#11112a'; ctx.fill()
+    ctx.translate(cx, cy)
+    ctx.rotate(angle)
+    ctx.scale(idlePulse, idlePulse)
+    ctx.drawImage(cache.canvas, -size / 2, -size / 2, size, size)
     ctx.restore()
 
-    // ── Segments
-    pool.forEach((student, i) => {
-      const startAngle = angle + i * sliceAngle - Math.PI / 2
-      const endAngle = startAngle + sliceAngle
-      const color = PALETTE[i % PALETTE.length]
-      const isWinner = isResult && winnerIndex === i
-
-      ctx.beginPath(); ctx.moveTo(cx, cy)
-      ctx.arc(cx, cy, radius, startAngle, endAngle); ctx.closePath()
-
-      if (isResult && !isWinner) {
-        // Dim non-winners
-        ctx.fillStyle = shadeColor(color, -60)
-        ctx.globalAlpha = 0.35
-        ctx.fill()
-        ctx.globalAlpha = 1
-      } else {
-        const midA = startAngle + sliceAngle / 2
-        const grad = ctx.createLinearGradient(
-          cx + Math.cos(midA) * radius * 0.25, cy + Math.sin(midA) * radius * 0.25,
-          cx + Math.cos(midA) * radius,         cy + Math.sin(midA) * radius,
-        )
-        grad.addColorStop(0, color)
-        grad.addColorStop(1, shadeColor(color, -30))
-        ctx.fillStyle = grad
-        if (isWinner) {
-          ctx.shadowColor = color; ctx.shadowBlur = 20
-        }
-        ctx.fill()
-        ctx.shadowBlur = 0
-      }
-      ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.lineWidth = 1; ctx.stroke()
-
-      // Label
-      const labelAngle = startAngle + sliceAngle / 2
-      const lx = cx + Math.cos(labelAngle) * radius * 0.66
-      const ly = cy + Math.sin(labelAngle) * radius * 0.66
-      ctx.save()
-      ctx.translate(lx, ly); ctx.rotate(labelAngle + Math.PI / 2)
-      if (isResult && winnerIndex !== i) ctx.globalAlpha = 0.25
-      const fs = pool.length <= 20
-        ? Math.max(10, Math.min(18, (radius * 0.28) / Math.sqrt(pool.length)))
-        : Math.max(7, Math.min(12, (radius * 0.22) / Math.sqrt(pool.length)))
-      ctx.font = `bold ${fs}px Inter,system-ui,sans-serif`
-      ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
-      ctx.shadowColor = 'rgba(0,0,0,0.7)'; ctx.shadowBlur = 4
-      if (showNamesFlag && pool.length <= 30) {
-        ctx.fillText(student.roll_number, 0, -fs * 0.65)
-        ctx.font = `${Math.max(6, fs * 0.72)}px Inter,system-ui,sans-serif`
-        ctx.fillText(student.name.split(' ')[0], 0, fs * 0.75)
-      } else {
-        ctx.fillText(student.roll_number, 0, 0)
-      }
-      ctx.globalAlpha = 1
-      ctx.restore()
-    })
-
-    // ── Glossy rim ring
-    const rimGrad = ctx.createRadialGradient(cx, cy, radius * 0.9, cx, cy, outerRadius + 14)
-    rimGrad.addColorStop(0, 'rgba(20,20,60,0)')
-    rimGrad.addColorStop(0.55, 'rgba(20,20,70,0.88)')
-    rimGrad.addColorStop(1, 'rgba(5,5,25,0.98)')
-    ctx.beginPath()
-    ctx.arc(cx, cy, outerRadius + 14, 0, Math.PI * 2)
-    ctx.arc(cx, cy, radius * 0.91, 0, Math.PI * 2, true)
-    ctx.fillStyle = rimGrad; ctx.fill()
-
-    // ── Marquee lights
+    // Marquee lights (no shadowBlur — cheap faux glow)
     const litIndex = Math.floor(marqueeT * 3) % 3
     for (let l = 0; l < 44; l++) {
       const lAngle = (l / 44) * Math.PI * 2 + marqueeT * Math.PI * 2
-      const lx2 = cx + Math.cos(lAngle) * (outerRadius + 5)
-      const ly2 = cy + Math.sin(lAngle) * (outerRadius + 5)
+      const lx = cx + Math.cos(lAngle) * (outerRadius + 5)
+      const ly = cy + Math.sin(lAngle) * (outerRadius + 5)
       const on = l % 3 === litIndex
-      ctx.beginPath(); ctx.arc(lx2, ly2, 4, 0, Math.PI * 2)
+      if (on) {
+        ctx.beginPath(); ctx.arc(lx, ly, 8, 0, Math.PI * 2)
+        ctx.fillStyle = 'rgba(255,224,130,0.25)'; ctx.fill()
+      }
+      ctx.beginPath(); ctx.arc(lx, ly, 4, 0, Math.PI * 2)
       ctx.fillStyle = on ? '#fffde7' : 'rgba(255,253,231,0.12)'
-      if (on) { ctx.shadowColor = '#ffe082'; ctx.shadowBlur = 10 }
-      ctx.fill(); ctx.shadowBlur = 0
+      ctx.fill()
     }
 
-    // ── Centre hub
+    // Hub
     const hubGrad = ctx.createRadialGradient(cx - 5, cy - 5, 2, cx, cy, 28)
     hubGrad.addColorStop(0, '#ffffff'); hubGrad.addColorStop(0.4, '#d0d0d0'); hubGrad.addColorStop(1, '#777')
     ctx.beginPath(); ctx.arc(cx, cy, 28, 0, Math.PI * 2)
-    ctx.fillStyle = hubGrad
-    ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 14; ctx.fill(); ctx.shadowBlur = 0
+    ctx.fillStyle = hubGrad; ctx.fill()
     ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 2; ctx.stroke()
 
-    // ── TICKER ARROW — large, prominent, pointing DOWN at top of wheel ──────────
-    // Positioned at the very top of the wheel (12 o'clock), pointing inward
-    const tickerY = cy - outerRadius - 2
+    // Ticker arrow
     ctx.save()
-    ctx.translate(cx, tickerY)
+    ctx.translate(cx, cy - outerRadius - 2)
     ctx.rotate(tickerBend)
-    // Shadow
-    ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 10
-    // Outer stroke (white border for visibility)
     ctx.beginPath()
-    ctx.moveTo(-14, -38)
-    ctx.lineTo(14, -38)
-    ctx.lineTo(0, 10)
-    ctx.closePath()
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.stroke()
-    // Fill
-    ctx.beginPath()
-    ctx.moveTo(-14, -38)
-    ctx.lineTo(14, -38)
-    ctx.lineTo(0, 10)
-    ctx.closePath()
-    // Gradient: bright red-orange
+    ctx.moveTo(-14, -38); ctx.lineTo(14, -38); ctx.lineTo(0, 10); ctx.closePath()
     const arrowGrad = ctx.createLinearGradient(0, -38, 0, 10)
-    arrowGrad.addColorStop(0, '#ff6b35')
-    arrowGrad.addColorStop(1, '#ff1744')
+    arrowGrad.addColorStop(0, '#ff6b35'); arrowGrad.addColorStop(1, '#ff1744')
     ctx.fillStyle = arrowGrad; ctx.fill()
-    ctx.shadowBlur = 0
-
-    // Small circle at the base of the arrow
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.stroke()
     ctx.beginPath(); ctx.arc(0, 12, 6, 0, Math.PI * 2)
-    ctx.fillStyle = '#ff1744'
-    ctx.shadowColor = '#ff1744'; ctx.shadowBlur = 8; ctx.fill(); ctx.shadowBlur = 0
+    ctx.fillStyle = '#ff1744'; ctx.fill()
     ctx.restore()
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // ── Idle animation loop (breath + marquee, all via refs, NO state) ────────────
@@ -455,117 +458,86 @@ export function FortuneWheel({ periodId, presentStudents, weights: _weights, onC
     setShowWinnerPopup(false)
     setWinnerPopupTag(null)
 
-    // Fire server call immediately
-    const resultPromise = performSpin(periodId, sessionId, fairnessMode, hardExcluded)
+    // Resolve the winner first (server action is now parallel/batched and fast),
+    // so the animation can ease straight to the exact landing angle with no
+    // mid-spin correction jump.
+    const result = await performSpin(periodId, sessionId, fairnessMode, hardExcluded)
+    if ('error' in result) {
+      showToast(result.error ?? 'Unknown error', 'error')
+      phaseRef.current = 'idle'
+      setPhase('idle')
+      return
+    }
+    if (result.sessionId && !sessionId) setSessionId(result.sessionId)
+    setLastSpinId(result.spinId)
+    setLastSpinNo(result.spinNo)
 
-    // Minimum spin time so animation isn't cut short
-    const effectiveDuration = reducedMotion ? 800 : spinDuration
+    cancelAnimationFrame(idleFrameRef.current)
+
+    const sliceAngle = (2 * Math.PI) / activePool.length
+    const wIdx = activePool.findIndex(s => s.id === result.winner.id)
+    const targetCentre = -(wIdx + 0.5) * sliceAngle   // winner centre under the 12 o'clock pointer
     const startAngle = angleRef.current
-    // Spin 7-10 full rotations (randomly) — decided client-side for immediate start
-    const preRotations = 7 + Math.floor(Math.random() * 3)
-    // We'll correct the final landing once we get the winner from server
+    const rotations = 5 + (result.animationSeed % 3)
+    const mod = (x: number) => ((x % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)
+    const targetAngle = startAngle + rotations * Math.PI * 2 + mod(targetCentre - startAngle)
+
+    const effectiveDuration = reducedMotion ? 700 : spinDuration
     let startTime: number | null = null
     let skipRequested = false
-    let serverResult: Awaited<typeof resultPromise> | null = null
-    let targetAngle = startAngle + preRotations * Math.PI * 2 // placeholder
-    let finalised = false
+    let lastTickIdx = Math.floor(startAngle / sliceAngle)
+    let lastTickTime = 0
+    let bendDecayAt = 0
 
     const skipHandler = (e: KeyboardEvent) => { if (e.key === 'Escape') skipRequested = true }
     window.addEventListener('keydown', skipHandler)
 
-    // Fetch winner from server in parallel
-    resultPromise.then(r => { serverResult = r })
-
-    cancelAnimationFrame(idleFrameRef.current)
-
-    let lastAngle = startAngle
-    let lastTickAt = startAngle
-    const sliceAngle = (2 * Math.PI) / activePool.length
+    const finish = () => {
+      window.removeEventListener('keydown', skipHandler)
+      angleRef.current = targetAngle
+      tickerBendRef.current = 0
+      drawWheel(targetAngle, activePool, 0, 1, marqueeTRef.current, wIdx, true, showNames)
+      setWinnerIdx(wIdx)
+      setLastWinner(result.winner)
+      setSpinCount(c => c + 1)
+      phaseRef.current = 'result'
+      setPhase('result')
+      setTimeout(() => {
+        setShowWinnerPopup(true)
+        playFanfare()
+      }, 250)
+    }
 
     const animate = (time: number) => {
       if (!startTime) startTime = time
-      const elapsed = time - startTime
-      const rawProgress = Math.min(elapsed / effectiveDuration, 1)
-      const easedProgress = reducedMotion ? rawProgress : wheelPickerEase(rawProgress)
-
-      // If server replied and we're in the last 20% — lock in the target angle
-      if (serverResult && !finalised && rawProgress > 0.8) {
-        if ('error' in serverResult) {
-          // Error — just finish wherever we are
-          finalised = true
-        } else {
-          const sr = serverResult
-          const wIdx = activePool.findIndex(s => s.id === sr.winner.id)
-          const targetCentre = -Math.PI / 2 - (wIdx + 0.5) * sliceAngle
-          // Align final angle so winner segment is at 12 o'clock
-          const currentMod = targetAngle % (Math.PI * 2)
-          const diff = ((targetCentre - currentMod) + Math.PI * 2) % (Math.PI * 2)
-          targetAngle = targetAngle + diff
-          finalised = true
-        }
-      }
-
-      const angle = startAngle + (targetAngle - startAngle) * easedProgress
+      const rawProgress = Math.min((time - startTime) / effectiveDuration, 1)
+      const eased = reducedMotion ? rawProgress : wheelPickerEase(rawProgress)
+      const angle = startAngle + (targetAngle - startAngle) * eased
       angleRef.current = angle
 
-      // Ticker bounce when crossing a segment boundary
-      const slicesCrossed = Math.floor((angle - lastTickAt) / sliceAngle)
-      if (slicesCrossed >= 1) {
-        // Faster spins = less bend; slower = more
-        const speed = (angle - lastAngle) / 0.016
-        tickerBendRef.current = Math.min(0.45, Math.abs(speed) * 0.002)
-        setTimeout(() => { tickerBendRef.current = 0 }, 100)
-        playTick(260 + Math.min(600, Math.abs(speed) * 0.3))
-        lastTickAt = angle
+      // Ticker flick on segment crossing — throttled so audio/oscillators never pile up
+      const idx = Math.floor(angle / sliceAngle)
+      if (idx !== lastTickIdx) {
+        lastTickIdx = idx
+        tickerBendRef.current = 0.4 * (1 - eased * 0.6)
+        bendDecayAt = time + 70
+        if (time - lastTickTime > 45) {
+          lastTickTime = time
+          playTick(300 + 500 * (1 - eased))
+        }
+      } else if (bendDecayAt && time > bendDecayAt) {
+        tickerBendRef.current *= 0.6
+        if (tickerBendRef.current < 0.01) { tickerBendRef.current = 0; bendDecayAt = 0 }
       }
-      lastAngle = angle
 
-      marqueeTRef.current = (marqueeTRef.current + 0.04) % 1
+      marqueeTRef.current = (marqueeTRef.current + 0.03) % 1
       drawWheel(angle, activePool, tickerBendRef.current, 1, marqueeTRef.current, null, false, showNames)
 
       if (rawProgress < 1 && !skipRequested) {
         animFrameRef.current = requestAnimationFrame(animate)
-        return
+      } else {
+        finish()
       }
-
-      // Animation done — wait for server if needed then finalise
-      window.removeEventListener('keydown', skipHandler)
-
-      const finishSpin = async () => {
-        const result = serverResult ?? await resultPromise
-        if ('error' in result) {
-          showToast(result.error ?? 'Unknown error', 'error')
-          phaseRef.current = 'idle'
-          setPhase('idle')
-          return
-        }
-        if (result.sessionId && !sessionId) setSessionId(result.sessionId)
-        setLastSpinId(result.spinId)
-        setLastSpinNo(result.spinNo)
-        setSpinCount(c => c + 1)
-
-        const wIdx = activePool.findIndex(s => s.id === result.winner.id)
-        const targetCentre = -Math.PI / 2 - (wIdx + 0.5) * sliceAngle
-        const currentMod = angleRef.current % (Math.PI * 2)
-        const diff = ((targetCentre - currentMod) + Math.PI * 2) % (Math.PI * 2)
-        const finalAngle = angleRef.current + diff
-        angleRef.current = finalAngle
-
-        // Snap draw
-        drawWheel(finalAngle, activePool, 0, 1, marqueeTRef.current, wIdx, true, showNames)
-        setWinnerIdx(wIdx)
-        setLastWinner(result.winner)
-
-        phaseRef.current = 'result'
-        setPhase('result')
-
-        setTimeout(() => {
-          setShowWinnerPopup(true)
-          playFanfare()
-        }, 350)
-      }
-
-      finishSpin()
     }
 
     animFrameRef.current = requestAnimationFrame(animate)
