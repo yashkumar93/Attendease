@@ -560,7 +560,7 @@ export default function AttendancePage() {
       {/* Sticky Action Bar (Tabs + Search + Edit / Submit / Audit) */}
       <div className="sticky top-[calc(44px+env(safe-area-inset-top,0px))] lg:top-0 z-20 bg-canvas/95 backdrop-blur-md p-3.5 sm:p-4 rounded-2xl border border-hairline/80 mb-6 shadow-xs flex flex-col gap-3">
         {/* Top Row: Status Filter Tabs & Action Buttons */}
-        <div className="flex flex-col sm:flex-row gap-3 items-start sm:items-center justify-between">
+        <div className="flex flex-wrap gap-3 items-center justify-between">
           {/* Status Filter Tabs */}
           <div
             role="tablist"
@@ -686,7 +686,7 @@ export default function AttendancePage() {
               )}
             </button>
           ) : !isEditing ? (
-            <div className="flex items-center gap-2 flex-wrap sm:justify-end flex-shrink-0">
+            <div className="flex items-center gap-2 flex-wrap min-w-0">
               <div className="flex items-center gap-1.5 text-xs text-success-foreground font-medium px-2.5 py-1.5 bg-success-light border border-success/30 rounded-lg whitespace-nowrap">
                 <svg className="w-4 h-4 flex-shrink-0 text-success" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
@@ -726,7 +726,7 @@ export default function AttendancePage() {
               <button
                 onClick={openWheel}
                 disabled={wheelLoading}
-                className="btn btn-sm btn-has-leading-icon flex items-center gap-1.5 whitespace-nowrap bg-gradient-to-r from-[#7c3aed] to-[#db2777] text-white hover:opacity-90 border-0 shadow-sm"
+                className="btn btn-sm btn-has-leading-icon flex items-center gap-1.5 whitespace-nowrap bg-[#1d1d1f] hover:bg-[#333336] text-white border-[#1d1d1f]"
                 title="Spin the Fortune Wheel to pick a present student"
               >
                 {wheelLoading ? (
@@ -735,7 +735,11 @@ export default function AttendancePage() {
                     <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
                   </svg>
                 ) : (
-                  <span className="text-base leading-none">🎡</span>
+                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" strokeWidth={1.75} stroke="currentColor">
+                    <circle cx="12" cy="12" r="9" />
+                    <circle cx="12" cy="12" r="2" />
+                    <path strokeLinecap="round" d="M12 3v7M12 14v7M4.2 7.5l6.1 3.5M13.7 13l6.1 3.5M19.8 7.5L13.7 11M10.3 13l-6.1 3.5" />
+                  </svg>
                 )}
                 Spin the Wheel
               </button>
