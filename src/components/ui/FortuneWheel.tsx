@@ -522,15 +522,15 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
   const [winnerTag, setWinnerTag] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
-  // ── Phone remote state (same user creds + same period session) ──────────────
+  // ── Phone remote state (small screen = remote, desktop = projector wheel) ──
   const [instanceId] = useState(() =>
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random()}`
   )
-  const [mountedAt] = useState(() => Date.now())
-  const [viewRole, setViewRole] = useState<'projector' | 'remote'>('projector')
-  const [forcedProjector, setForcedProjector] = useState(false)
+  const [viewRole, setViewRole] = useState<'projector' | 'remote'>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 'remote' : 'projector'
+  )
   const [syncIdentity, setSyncIdentity] = useState<{ userId: string; periodLabel: string } | null>(null)
   const [remoteCount, setRemoteCount] = useState(0)
   const [showRemoteModal, setShowRemoteModal] = useState(false)
@@ -1169,32 +1169,12 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
     const handlePresenceSync = () => {
       const stateMap = syncChannel.presenceState() as Record<string, Record<string, unknown>[]>
       let remotes = 0
-      let olderProjectorExists = false
-
       for (const entries of Object.values(stateMap)) {
         for (const entry of entries) {
           if (entry.role === 'remote') remotes++
-          if (entry.role === 'projector' && entry.id !== instanceId) {
-            const otherTs = typeof entry.ts === 'number' ? entry.ts : 0
-            const otherId = String(entry.id ?? '')
-            if (otherTs < mountedAt || (otherTs === mountedAt && otherId < instanceId)) {
-              olderProjectorExists = true
-            }
-          }
         }
       }
-
       setRemoteCount(remotes)
-
-      // If another projector instance is already running for this user & period,
-      // step aside cleanly into phone-remote mode so opening the same session on a
-      // phone automatically operates the projector wheel.
-      if (olderProjectorExists && !forcedProjector && spinsRef.current.length === 0) {
-        cancelAnimationFrame(loopRef.current)
-        loopRef.current = 0
-        motionRef.current = null
-        setViewRole('remote')
-      }
     }
 
     syncChannel
@@ -1209,7 +1189,7 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
       })
       .subscribe(async (status: string) => {
         if (status === 'SUBSCRIBED') {
-          await syncChannel.track({ role: 'projector', id: instanceId, ts: mountedAt }).catch(() => {})
+          await syncChannel.track({ role: 'projector', id: instanceId }).catch(() => {})
           syncChannel
             .send({ type: 'broadcast', event: 'state', payload: latestStateRef.current() })
             .catch(() => {})
@@ -1236,7 +1216,7 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
       supabase.removeChannel(syncChannel)
       supabase.removeChannel(discoveryChannel)
     }
-  }, [forcedProjector, instanceId, mountedAt, periodId, syncIdentity, viewRole])
+  }, [instanceId, periodId, syncIdentity, viewRole])
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {})
@@ -1343,17 +1323,36 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
   }, [])
 
   // ── Render ──────────────────────────────────────────────────────────────────
-  if (viewRole === 'remote' && syncIdentity) {
+  if (viewRole === 'remote') {
+    if (!syncIdentity) {
+      return (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Phone Remote"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            display: 'grid',
+            placeItems: 'center',
+            background: '#0a0a0b',
+            color: 'rgba(255,255,255,0.7)',
+            fontSize: 14,
+            fontFamily: 'Inter,-apple-system,system-ui,sans-serif',
+          }}
+        >
+          Connecting phone remote…
+        </div>
+      )
+    }
     return (
       <WheelRemote
         periodId={periodId}
         userId={syncIdentity.userId}
         initialLabel={syncIdentity.periodLabel}
         onClose={onClose}
-        onSwitchToProjector={() => {
-          setForcedProjector(true)
-          setViewRole('projector')
-        }}
+        onSwitchToProjector={() => setViewRole('projector')}
       />
     )
   }
@@ -1630,7 +1629,7 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
                 <span>{remoteCount > 0 ? `${remoteCount} phone connected` : 'Waiting for phone…'}</span>
               </div>
               <p className="fw-help" style={{ marginTop: 10 }}>
-                Sign in with the same account on your phone and open this attendance period → <strong>Spin the Wheel</strong> (it switches into Remote mode automatically), or open this direct link on your phone:
+                Sign in with the same account on your phone and open this attendance period → <strong>Spin the Wheel</strong> (small screens open in Remote mode automatically), or open this direct link on your phone:
               </p>
               <div className="fw-url-row">
                 <code className="fw-url-code">/dashboard/wheel-remote/{periodId}</code>
