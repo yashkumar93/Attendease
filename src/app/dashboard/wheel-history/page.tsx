@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useEffect, useMemo } from 'react'
+import Link from 'next/link'
 import {
   getWheelSessions,
   getSessionSpins,
@@ -106,11 +107,16 @@ export default function WheelHistoryPage() {
 
   return (
     <div className="animate-fade-in">
-      <div className="mb-6">
-        <h1 className="text-2xl font-semibold text-ink tracking-tight">Wheel History</h1>
-        <p className="text-sm text-muted mt-1">
-          Sessions grouped by date and time — select any session to view its spins
-        </p>
+      <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold text-ink tracking-tight">Wheel History</h1>
+          <p className="text-sm text-muted mt-1">
+            Sessions grouped by date and time — select any session to view its spins
+          </p>
+        </div>
+        <Link href="/dashboard/wheel-remote" className="btn btn-secondary btn-sm self-start sm:self-auto">
+          Phone remote
+        </Link>
       </div>
 
       {loading ? (

@@ -1,9 +1,10 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 'use client'
 
-import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import type { CSSProperties } from 'react'
 import { saveWheelSession } from '@/app/actions/wheel'
+import { createClient } from '@/lib/supabase/client'
 import {
   W0,
   P,
@@ -16,6 +17,15 @@ import {
   type WheelStudent,
   type SaveWheelSessionPayload,
 } from '@/lib/wheel/algorithm'
+import {
+  FAIRNESS_MODES as MODES,
+  OUTCOME_OPTIONS as OUTCOME_TAGS,
+  discoveryChannelName,
+  syncChannelName,
+  type WheelRemoteCommand,
+  type WheelRemoteState,
+} from '@/lib/wheel/remoteTypes'
+import { WheelRemote } from '@/components/ui/WheelRemote'
 import { useToast } from '@/components/ui/ToastProvider'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -43,14 +53,6 @@ const G = {
 /** Flapper spring (≈9 Hz, lightly damped). */
 const FLAP_K = 3200
 const FLAP_B = 25
-
-const OUTCOME_TAGS = ['Answered', 'Skipped', 'Absent in room', 'Presented', 'Led activity']
-
-const MODES: { mode: FairnessMode; label: string; help: string }[] = [
-  { mode: 'smart', label: 'Smart fair', help: 'Recently picked students become less likely, then recover over the next few spins.' },
-  { mode: 'random', label: 'Random', help: 'Every student has exactly the same chance on every spin.' },
-  { mode: 'roundrobin', label: 'Round robin', help: 'Nobody is picked twice until everyone present has been picked once.' },
-]
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -506,8 +508,7 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
   const [pool] = useState<WheelStudent[]>(() =>
     [...presentStudents].sort((a, b) => a.roll_number.localeCompare(b.roll_number, undefined, { numeric: true }))
   )
-  const [hardExcluded, setHardExcluded] = useState<number[]>([])
-  const activePool = useMemo(() => pool.filter(s => !hardExcluded.includes(s.id)), [pool, hardExcluded])
+  const activePool = pool
   const poolKey = activePool.map(s => s.id).join(',')
   const N = activePool.length
 
@@ -515,10 +516,26 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
   const [phase, setPhase] = useState<SpinPhase>('idle')
   const [lastWinner, setLastWinner] = useState<WheelStudent | null>(null)
   const [lastSpinNo, setLastSpinNo] = useState(0)
+  const [spinCount, setSpinCount] = useState(0)
   const [winnerIdx, setWinnerIdx] = useState<number | null>(null)
   const [showWinnerPopup, setShowWinnerPopup] = useState(false)
   const [winnerTag, setWinnerTag] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+
+  // ── Phone remote state (same user creds + same period session) ──────────────
+  const [instanceId] = useState(() =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random()}`
+  )
+  const [mountedAt] = useState(() => Date.now())
+  const [viewRole, setViewRole] = useState<'projector' | 'remote'>('projector')
+  const [forcedProjector, setForcedProjector] = useState(false)
+  const [syncIdentity, setSyncIdentity] = useState<{ userId: string; periodLabel: string } | null>(null)
+  const [remoteCount, setRemoteCount] = useState(0)
+  const [showRemoteModal, setShowRemoteModal] = useState(false)
+  const [copiedLink, setCopiedLink] = useState(false)
+  const syncChannelRef = useRef<ReturnType<ReturnType<typeof createClient>['channel']> | null>(null)
 
   // ── Settings (persisted per browser) ────────────────────────────────────────
   const [initial] = useState(readSettings)
@@ -921,7 +938,6 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
     if (fairnessMode === 'smart') {
       smartTouchedRef.current = true
       for (const s of pool) {
-        if (hardExcluded.includes(s.id)) continue
         const cur = weightsMapRef.current.get(s.id) ?? W0
         const isWinner = s.id === winner.id
         const next = isWinner ? Math.max(W_MIN, cur * P) : Math.min(W0, cur + (W0 - cur) * RECOVERY_RATE)
@@ -945,6 +961,7 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
       preLastPickedAt,
       preSmartTouched,
     })
+    setSpinCount(spinsRef.current.length)
 
     const reduced = reducedRef.current
     const m: Motion = {
@@ -967,9 +984,18 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
     }
     motionRef.current = m
     ensureLoop()
-  }, [activePool, ensureLoop, fairnessMode, hardExcluded, pool, showToast, spinDuration])
+  }, [activePool, ensureLoop, fairnessMode, pool, showToast, spinDuration])
 
-  const resetResult = () => {
+  const handleUndo = useCallback(() => {
+    const popped = spinsRef.current.pop()
+    if (!popped) return
+    weightsMapRef.current = popped.preWeights
+    pickDeltaRef.current = popped.prePickDelta
+    lastPickedAtRef.current = popped.preLastPickedAt
+    smartTouchedRef.current = popped.preSmartTouched
+    setSpinCount(spinsRef.current.length)
+    toastRef.current('Pick undone — fairness weights restored', 'info')
+    setLastWinner(null)
     setShowWinnerPopup(false)
     setWinnerIdx(null)
     setWinnerTag(null)
@@ -977,37 +1003,17 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
       phaseRef.current = 'idle'
       setPhase('idle')
     }
-  }
+  }, [])
 
-  const handleHardExclude = () => {
-    if (!lastWinner) return
-    setHardExcluded(prev => [...prev, lastWinner.id])
-    showToast(`${lastWinner.roll_number} removed from this session`, 'info')
-    setLastWinner(null)
-    resetResult()
-  }
-
-  const handleUndo = () => {
-    const popped = spinsRef.current.pop()
-    if (!popped) return
-    weightsMapRef.current = popped.preWeights
-    pickDeltaRef.current = popped.prePickDelta
-    lastPickedAtRef.current = popped.preLastPickedAt
-    smartTouchedRef.current = popped.preSmartTouched
-    showToast('Pick undone — fairness weights restored', 'info')
-    setLastWinner(null)
-    resetResult()
-  }
-
-  const handleOutcomeTag = (tag: string) => {
+  const handleOutcomeTag = useCallback((tag: string) => {
     const last = spinsRef.current[spinsRef.current.length - 1]
     if (!last) return
     const next = last.outcomeTag === tag ? null : tag
     last.outcomeTag = next
     setWinnerTag(next)
-  }
+  }, [])
 
-  const handleClose = async () => {
+  const handleClose = useCallback(async () => {
     if (saving) return
     cancelAnimationFrame(loopRef.current)
     loopRef.current = 0
@@ -1020,16 +1026,217 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
       try {
         const res = await saveWheelSession(buildSessionPayload())
         if ('error' in res && res.error) {
-          showToast(res.error, 'error')
+          toastRef.current(res.error, 'error')
         }
       } catch {
-        showToast('Could not save wheel history', 'error')
+        toastRef.current('Could not save wheel history', 'error')
       } finally {
         setSaving(false)
       }
     }
+    syncChannelRef.current?.send({ type: 'broadcast', event: 'ended', payload: {} }).catch(() => {})
     onClose()
-  }
+  }, [buildSessionPayload, onClose, saving])
+
+  // ── Phone remote sync (Realtime Broadcast + Presence) ───────────────────────
+  useEffect(() => {
+    let active = true
+    const supabase = createClient()
+    Promise.all([
+      supabase.auth.getUser(),
+      supabase
+        .from('periods')
+        .select('classes(class_name), subjects(subject_name)')
+        .eq('id', periodId)
+        .single(),
+    ])
+      .then(([{ data: { user } }, { data: period }]) => {
+        if (!active || !user) return
+        const p = period as any
+        const cls = p?.classes?.class_name ?? 'Class'
+        const subj = p?.subjects?.subject_name ?? null
+        setSyncIdentity({
+          userId: user.id,
+          periodLabel: subj ? `${cls} · ${subj}` : cls,
+        })
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [periodId])
+
+  const buildRemoteState = useCallback((): WheelRemoteState => {
+    const wColor = winnerIdx !== null ? PALETTE[colorIndex(winnerIdx, N)] : null
+    return {
+      phase,
+      activeCount: N,
+      spinCount,
+      lastSpinNo,
+      lastWinner,
+      winnerColor: wColor,
+      winnerTag,
+      showWinnerPopup,
+      fairnessMode,
+      spinDuration,
+      soundOn,
+      saving,
+      periodLabel: syncIdentity?.periodLabel,
+    }
+  }, [
+    N,
+    fairnessMode,
+    lastSpinNo,
+    lastWinner,
+    phase,
+    saving,
+    showWinnerPopup,
+    soundOn,
+    spinCount,
+    spinDuration,
+    syncIdentity?.periodLabel,
+    winnerIdx,
+    winnerTag,
+  ])
+
+  const handleRemoteCommand = useCallback(
+    (cmd: WheelRemoteCommand) => {
+      if (!cmd || typeof cmd.action !== 'string') return
+      switch (cmd.action) {
+        case 'spin':
+          handleSpin()
+          break
+        case 'skip':
+          if (motionRef.current) motionRef.current.skip = true
+          break
+        case 'outcome':
+          handleOutcomeTag(cmd.tag)
+          break
+        case 'undo':
+          handleUndo()
+          break
+        case 'dismiss':
+          setShowWinnerPopup(false)
+          break
+        case 'show_result':
+          setShowWinnerPopup(true)
+          break
+        case 'set_mode':
+          setFairnessMode(cmd.mode)
+          break
+        case 'set_duration':
+          setSpinDuration(Math.min(10000, Math.max(3000, cmd.duration)))
+          break
+        case 'set_sound':
+          setSoundOn(Boolean(cmd.soundOn))
+          break
+        case 'close_wheel':
+          handleClose()
+          break
+      }
+    },
+    [handleClose, handleOutcomeTag, handleSpin, handleUndo]
+  )
+
+  const latestStateRef = useRef(buildRemoteState)
+  const remoteCmdRef = useRef(handleRemoteCommand)
+  useEffect(() => {
+    latestStateRef.current = buildRemoteState
+    remoteCmdRef.current = handleRemoteCommand
+  }, [buildRemoteState, handleRemoteCommand])
+
+  // Broadcast state whenever wheel state or settings update on projector
+  useEffect(() => {
+    if (viewRole !== 'projector' || !syncChannelRef.current) return
+    syncChannelRef.current
+      .send({ type: 'broadcast', event: 'state', payload: buildRemoteState() })
+      .catch(() => {})
+  }, [buildRemoteState, viewRole])
+
+  // Subscribe to session sync + discovery channels while acting as projector
+  useEffect(() => {
+    if (!syncIdentity || viewRole !== 'projector') return
+    const supabase = createClient()
+
+    const syncChannel = supabase.channel(syncChannelName(syncIdentity.userId, periodId), {
+      config: {
+        broadcast: { self: false },
+        presence: { key: instanceId },
+      },
+    })
+    syncChannelRef.current = syncChannel
+
+    const handlePresenceSync = () => {
+      const stateMap = syncChannel.presenceState() as Record<string, Record<string, unknown>[]>
+      let remotes = 0
+      let olderProjectorExists = false
+
+      for (const entries of Object.values(stateMap)) {
+        for (const entry of entries) {
+          if (entry.role === 'remote') remotes++
+          if (entry.role === 'projector' && entry.id !== instanceId) {
+            const otherTs = typeof entry.ts === 'number' ? entry.ts : 0
+            const otherId = String(entry.id ?? '')
+            if (otherTs < mountedAt || (otherTs === mountedAt && otherId < instanceId)) {
+              olderProjectorExists = true
+            }
+          }
+        }
+      }
+
+      setRemoteCount(remotes)
+
+      // If another projector instance is already running for this user & period,
+      // step aside cleanly into phone-remote mode so opening the same session on a
+      // phone automatically operates the projector wheel.
+      if (olderProjectorExists && !forcedProjector && spinsRef.current.length === 0) {
+        cancelAnimationFrame(loopRef.current)
+        loopRef.current = 0
+        motionRef.current = null
+        setViewRole('remote')
+      }
+    }
+
+    syncChannel
+      .on('presence', { event: 'sync' }, handlePresenceSync)
+      .on('broadcast', { event: 'hello' }, () => {
+        syncChannel
+          .send({ type: 'broadcast', event: 'state', payload: latestStateRef.current() })
+          .catch(() => {})
+      })
+      .on('broadcast', { event: 'cmd' }, ({ payload }: { payload: unknown }) => {
+        remoteCmdRef.current(payload as WheelRemoteCommand)
+      })
+      .subscribe(async (status: string) => {
+        if (status === 'SUBSCRIBED') {
+          await syncChannel.track({ role: 'projector', id: instanceId, ts: mountedAt }).catch(() => {})
+          syncChannel
+            .send({ type: 'broadcast', event: 'state', payload: latestStateRef.current() })
+            .catch(() => {})
+        }
+      })
+
+    const discoveryChannel = supabase.channel(discoveryChannelName(syncIdentity.userId), {
+      config: { presence: { key: `${periodId}-${instanceId}` } },
+    })
+    discoveryChannel.subscribe(async (status: string) => {
+      if (status === 'SUBSCRIBED') {
+        await discoveryChannel
+          .track({
+            periodId,
+            periodLabel: syncIdentity.periodLabel,
+            startedAt: startedAtRef.current || new Date().toISOString(),
+          })
+          .catch(() => {})
+      }
+    })
+
+    return () => {
+      syncChannelRef.current = null
+      supabase.removeChannel(syncChannel)
+      supabase.removeChannel(discoveryChannel)
+    }
+  }, [forcedProjector, instanceId, mountedAt, periodId, syncIdentity, viewRole])
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {})
@@ -1041,11 +1248,12 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (motionRef.current) { motionRef.current.skip = true; return }
+        if (showRemoteModal) { setShowRemoteModal(false); return }
         if (showSettings) { setShowSettings(false); return }
         if (showWinnerPopup) { setShowWinnerPopup(false); return }
         return
       }
-      if (showSettings || showWinnerPopup) return
+      if (showRemoteModal || showSettings || showWinnerPopup) return
       if (e.key === ' ' || e.key === 'Enter' || e.key === 'PageDown') {
         e.preventDefault()
         handleSpin()
@@ -1055,7 +1263,7 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [showSettings, showWinnerPopup, handleSpin])
+  }, [showRemoteModal, showSettings, showWinnerPopup, handleSpin])
 
   // ── Confetti: paper pieces drifting down, not an explosion ──────────────────
   useEffect(() => {
@@ -1135,6 +1343,21 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
   }, [])
 
   // ── Render ──────────────────────────────────────────────────────────────────
+  if (viewRole === 'remote' && syncIdentity) {
+    return (
+      <WheelRemote
+        periodId={periodId}
+        userId={syncIdentity.userId}
+        initialLabel={syncIdentity.periodLabel}
+        onClose={onClose}
+        onSwitchToProjector={() => {
+          setForcedProjector(true)
+          setViewRole('projector')
+        }}
+      />
+    )
+  }
+
   const R = D / 2
   const hubSize = 2 * G.hub * R
   const flapW = 0.16 * R
@@ -1142,7 +1365,6 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
   const pivotY = 0.06 * R
   const sAngle = TAU / Math.max(1, N)
   const winnerColor = winnerIdx !== null ? PALETTE[colorIndex(winnerIdx, N)] : '#d2d2d7'
-  const removed = pool.filter(s => hardExcluded.includes(s.id))
   const modeHelp = MODES.find(m => m.mode === fairnessMode)?.help ?? ''
 
   return (
@@ -1155,10 +1377,19 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
           <span className="fw-title">Fortune Wheel</span>
           <span className="fw-sub">
             {N} {N === 1 ? 'student' : 'students'}
-            {removed.length > 0 && ` · ${removed.length} removed`}
           </span>
         </div>
         <div className="fw-bar-right">
+          <button
+            className="fw-ghost fw-remote-pill"
+            onClick={() => {
+              setCopiedLink(false)
+              setShowRemoteModal(true)
+            }}
+          >
+            <span className="fw-r-dot" data-on={remoteCount > 0 ? '1' : '0'} />
+            <span>{remoteCount > 0 ? `Remote · ${remoteCount}` : 'Phone remote'}</span>
+          </button>
           <button className="fw-ghost" onClick={() => setShowSettings(true)} disabled={phase === 'spinning'}>
             Modify wheel
           </button>
@@ -1265,6 +1496,7 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
             <>Press <kbd className="fw-kbd">Space</kbd> to spin · <kbd className="fw-kbd">F</kbd> for full screen</>
           )}
         </div>
+        <p className="fw-credit">If It Works, Thank Yash</p>
       </div>
 
       {/* ── Winner ── */}
@@ -1309,9 +1541,6 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
               <button className="fw-btn-primary" onClick={handleSpin} disabled={N < 2}>Spin again</button>
               <button className="fw-btn-secondary" onClick={handleUndo}>Undo</button>
             </div>
-            <button className="fw-btn-danger" onClick={handleHardExclude}>
-              Remove {lastWinner.roll_number} from this session
-            </button>
           </div>
         </div>
       )}
@@ -1373,32 +1602,53 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
               />
             </div>
 
-            {removed.length > 0 && (
-              <>
-                <div className="fw-divider" />
-                <div className="fw-block">
-                  <div className="fw-row">
-                    <p className="fw-label">Removed this session</p>
-                    <button className="fw-link" onClick={() => setHardExcluded([])}>Restore all</button>
-                  </div>
-                  <ul className="fw-removed">
-                    {removed.map(s => (
-                      <li key={s.id}>
-                        <span className="fw-removed-roll">{s.roll_number}</span>
-                        <span className="fw-removed-name">{s.name}</span>
-                        <button className="fw-link" onClick={() => setHardExcluded(prev => prev.filter(x => x !== s.id))}>Restore</button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              </>
-            )}
-
             <p className="fw-foot">
-              Winners are drawn on the server using a cryptographically secure, weighted Fisher–Yates selection. The wheel only animates the result.
+              Winners are drawn using a cryptographically secure, weighted selection and saved to history when this session closes.
             </p>
 
             <button className="fw-btn-primary fw-done" onClick={() => setShowSettings(false)}>Done</button>
+          </div>
+        </div>
+      )}
+
+      {/* ── Phone remote modal ── */}
+      {showRemoteModal && (
+        <div className="fw-overlay" onClick={() => setShowRemoteModal(false)}>
+          <div className="fw-sheet" role="dialog" aria-modal="true" aria-labelledby="fw-remote-title" onClick={e => e.stopPropagation()}>
+            <div className="fw-row">
+              <h2 id="fw-remote-title">Phone remote</h2>
+              <button className="fw-icon" onClick={() => setShowRemoteModal(false)} aria-label="Close">
+                <svg width="16" height="16" fill="none" viewBox="0 0 24 24" strokeWidth={1.6} stroke="currentColor">
+                  <path strokeLinecap="round" d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              </button>
+            </div>
+
+            <div className="fw-block">
+              <div className="fw-remote-status">
+                <span className="fw-r-dot" data-on={remoteCount > 0 ? '1' : '0'} />
+                <span>{remoteCount > 0 ? `${remoteCount} phone connected` : 'Waiting for phone…'}</span>
+              </div>
+              <p className="fw-help" style={{ marginTop: 10 }}>
+                Sign in with the same account on your phone and open this attendance period → <strong>Spin the Wheel</strong> (it switches into Remote mode automatically), or open this direct link on your phone:
+              </p>
+              <div className="fw-url-row">
+                <code className="fw-url-code">/dashboard/wheel-remote/{periodId}</code>
+                <button
+                  type="button"
+                  className="fw-url-copy"
+                  onClick={() => {
+                    const url = `${window.location.origin}/dashboard/wheel-remote/${periodId}`
+                    navigator.clipboard?.writeText(url).catch(() => {})
+                    setCopiedLink(true)
+                  }}
+                >
+                  {copiedLink ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            </div>
+
+            <button className="fw-btn-primary fw-done" onClick={() => setShowRemoteModal(false)}>Done</button>
           </div>
         </div>
       )}
@@ -1432,6 +1682,15 @@ const CSS = `
   background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);transition:background .15s,color .15s}
 .fw-ghost:hover:not(:disabled){background:rgba(255,255,255,.12);color:#fff}
 .fw-ghost:disabled{opacity:.4}
+.fw-remote-pill{display:inline-flex;align-items:center;gap:7px}
+.fw-r-dot{width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,.32);flex-shrink:0}
+.fw-r-dot[data-on="1"]{background:#30d158;box-shadow:0 0 8px rgba(48,209,88,.65)}
+.fw-remote-status{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:#fff;padding:10px 12px;
+  border-radius:10px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.08)}
+.fw-url-row{display:flex;align-items:center;gap:8px;margin-top:12px;padding:6px 6px 6px 10px;border-radius:10px;
+  background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.1)}
+.fw-url-code{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:rgba(255,255,255,.78)}
+.fw-url-copy{height:28px;padding:0 12px;border-radius:7px;background:#0066cc;color:#fff;font-size:12px;font-weight:600;flex-shrink:0}
 .fw-icon{width:30px;height:30px;display:grid;place-items:center;border-radius:8px;color:rgba(255,255,255,.6);transition:background .15s,color .15s}
 .fw-icon:hover{background:rgba(255,255,255,.08);color:#fff}
 
@@ -1459,13 +1718,14 @@ const CSS = `
 .fw-hub:active:not(:disabled){transform:scale(.97)}
 .fw-fade{animation:fw-fade .35s ease-out}
 
-.fw-controls{flex-shrink:0;display:flex;flex-direction:column;align-items:center;gap:10px;padding:14px 0 22px}
+.fw-controls{flex-shrink:0;display:flex;flex-direction:column;align-items:center;gap:8px;padding:12px 0 16px}
 .fw-primary{min-width:168px;height:44px;padding:0 28px;border-radius:9999px;background:#0066cc;color:#fff;
   font-size:15px;font-weight:600;letter-spacing:-.01em;transition:background .15s,transform .1s}
 .fw-primary:hover:not(:disabled){background:#0071e3}
 .fw-primary:active:not(:disabled){transform:scale(.98)}
 .fw-primary:disabled{background:rgba(255,255,255,.08);color:rgba(255,255,255,.45)}
 .fw-hint{min-height:18px;font-size:12px;color:rgba(255,255,255,.36)}
+.fw-credit{font-size:11px;letter-spacing:.01em;color:rgba(255,255,255,.26)}
 .fw-kbd{display:inline-block;padding:1px 6px;margin:0 3px;border-radius:5px;border:1px solid rgba(255,255,255,.14);
   font-family:inherit;font-size:11px;color:rgba(255,255,255,.6)}
 .fw-link{font-size:13px;color:#2997ff;background:none;padding:0}
@@ -1496,8 +1756,6 @@ const CSS = `
 .fw-btn-primary:disabled{opacity:.4}
 .fw-btn-secondary{height:44px;padding:0 22px;border-radius:9999px;background:#f5f5f7;color:#1d1d1f;font-size:15px;font-weight:500;transition:background .15s}
 .fw-btn-secondary:hover{background:#e8e8ed}
-.fw-btn-danger{display:block;margin:16px auto 0;font-size:13px;color:#b30000;background:none}
-.fw-btn-danger:hover{text-decoration:underline}
 
 .fw-sheet{width:100%;max-width:400px;max-height:calc(100vh - 32px);overflow-y:auto;padding:22px 24px 24px;border-radius:18px;
   background:#1c1c1e;color:#f5f5f7;border:1px solid rgba(255,255,255,.08);box-shadow:0 30px 80px rgba(0,0,0,.6);
@@ -1519,10 +1777,6 @@ const CSS = `
 .fw-switch::after{content:'';position:absolute;top:2px;left:2px;width:27px;height:27px;border-radius:50%;background:#fff;
   box-shadow:0 2px 4px rgba(0,0,0,.25);transition:transform .2s cubic-bezier(.2,.8,.2,1)}
 .fw-switch[aria-checked="true"]::after{transform:translateX(20px)}
-.fw-removed{margin-top:10px;display:flex;flex-direction:column;gap:6px}
-.fw-removed li{display:flex;align-items:center;gap:10px;font-size:13px}
-.fw-removed-roll{font-weight:600;font-variant-numeric:tabular-nums;min-width:48px}
-.fw-removed-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:rgba(255,255,255,.6)}
 .fw-foot{margin-top:22px;font-size:12px;line-height:1.45;color:rgba(255,255,255,.4)}
 .fw-done{width:100%;margin-top:18px}
 

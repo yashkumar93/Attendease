@@ -117,6 +117,34 @@ export async function getWheelPool(periodId: number) {
   return { pool: presentStudents, weights }
 }
 
+/** Lightweight metadata for a period (used by the phone remote UI). */
+export async function getWheelSessionMeta(periodId: number) {
+  const supabase = await createClient()
+  const [{ data: { user } }, { data: period }] = await Promise.all([
+    supabase.auth.getUser(),
+    supabase
+      .from('periods')
+      .select('id, date, period_number, classes(class_name), subjects(subject_name)')
+      .eq('id', periodId)
+      .single(),
+  ])
+
+  if (!user) return { error: 'Not authenticated' }
+  if (!period) return { error: 'Period not found' }
+
+  const p = period as any
+  const className = p.classes?.class_name ?? 'Class'
+  const subjectName = p.subjects?.subject_name ?? null
+  const label = subjectName ? `${className} · ${subjectName}` : className
+
+  return {
+    userId: user.id,
+    periodId,
+    label,
+    date: p.date as string,
+  }
+}
+
 /** Save the entire wheel session + spins + updated weights after the session ends. */
 export async function saveWheelSession(payload: SaveWheelSessionPayload) {
   const res = await persistWheelSession(payload)
