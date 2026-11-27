@@ -28,6 +28,13 @@ export const STAFF_DIRECTORY: Record<string, StaffProfile> = {
     role: 'admin',
     initials: 'PK',
   },
+  'rashmi@niat.in': {
+    name: 'Rashmi',
+    post: 'Success Coach',
+    email: 'rashmi@niat.in',
+    role: 'admin',
+    initials: 'RS',
+  },
   'yash@niat.in': {
     name: 'Yash',
     post: 'Tech Instructor (Frontend Technologies & GENAI )',

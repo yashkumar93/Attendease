@@ -33,6 +33,7 @@ DECLARE
   admin1_id uuid := gen_random_uuid();
   admin2_id uuid := gen_random_uuid();
   admin3_id uuid := gen_random_uuid();
+  admin4_id uuid := gen_random_uuid();
   
   -- Instructors
   inst1_id uuid := gen_random_uuid();
@@ -42,7 +43,7 @@ DECLARE
 BEGIN
   -- 1. Clean up existing users if script is re-run
   DELETE FROM auth.users WHERE LOWER(email) IN (
-    'ujjwal@niat.in', 'divesh@niat.in', 'pankaj@niat.in',
+    'ujjwal@niat.in', 'divesh@niat.in', 'pankaj@niat.in', 'rashmi@niat.in',
     'yash@niat.in', 'skund@niat.in', 'inderjit@niat.in', 'rishabh@niat.in'
   );
 
@@ -60,6 +61,7 @@ BEGIN
     (admin1_id, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'ujjwal@niat.in', crypt('password123', gen_salt('bf')), now(), '{"provider":"email","providers":["email"]}'::jsonb, '{"full_name":"Ujjwal","name":"Ujjwal","post":"Business Operations Associate (BOA)","email":"Ujjwal@niat.in"}'::jsonb, '', '', '', '', '', '', '', '', now(), now()),
     (admin2_id, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'divesh@niat.in', crypt('password123', gen_salt('bf')), now(), '{"provider":"email","providers":["email"]}'::jsonb, '{"full_name":"Divesh","name":"Divesh","post":"Program Manager (PM)","email":"divesh@niat.in"}'::jsonb, '', '', '', '', '', '', '', '', now(), now()),
     (admin3_id, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'pankaj@niat.in', crypt('password123', gen_salt('bf')), now(), '{"provider":"email","providers":["email"]}'::jsonb, '{"full_name":"Pankaj","name":"Pankaj","post":"Program Manager Associate (PMA)","email":"pankaj@niat.in"}'::jsonb, '', '', '', '', '', '', '', '', now(), now()),
+    (admin4_id, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'rashmi@niat.in', crypt('rasmi123', gen_salt('bf')), now(), '{"provider":"email","providers":["email"]}'::jsonb, '{"full_name":"Rashmi","name":"Rashmi","post":"Success Coach","email":"rashmi@niat.in"}'::jsonb, '', '', '', '', '', '', '', '', now(), now()),
     
     -- Instructors
     (inst1_id, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'yash@niat.in', crypt('password123', gen_salt('bf')), now(), '{"provider":"email","providers":["email"]}'::jsonb, '{"full_name":"Yash","name":"Yash","post":"Tech Instructor (Frontend Technologies & GENAI )","email":"Yash@niat.in"}'::jsonb, '', '', '', '', '', '', '', '', now(), now()),
@@ -76,6 +78,7 @@ BEGIN
     (gen_random_uuid(), admin1_id, admin1_id::text, format('{"sub":"%s","email":"%s"}', admin1_id::text, 'ujjwal@niat.in')::jsonb, 'email', now(), now(), now()),
     (gen_random_uuid(), admin2_id, admin2_id::text, format('{"sub":"%s","email":"%s"}', admin2_id::text, 'divesh@niat.in')::jsonb, 'email', now(), now(), now()),
     (gen_random_uuid(), admin3_id, admin3_id::text, format('{"sub":"%s","email":"%s"}', admin3_id::text, 'pankaj@niat.in')::jsonb, 'email', now(), now(), now()),
+    (gen_random_uuid(), admin4_id, admin4_id::text, format('{"sub":"%s","email":"%s"}', admin4_id::text, 'rashmi@niat.in')::jsonb, 'email', now(), now(), now()),
     
     -- Instructors
     (gen_random_uuid(), inst1_id, inst1_id::text, format('{"sub":"%s","email":"%s"}', inst1_id::text, 'yash@niat.in')::jsonb, 'email', now(), now(), now()),
@@ -89,6 +92,7 @@ BEGIN
     (admin1_id, 'admin', 'Ujjwal', true, now(), now()),
     (admin2_id, 'admin', 'Divesh', true, now(), now()),
     (admin3_id, 'admin', 'Pankaj', true, now(), now()),
+    (admin4_id, 'admin', 'Rashmi', true, now(), now()),
     (inst1_id, 'instructor', 'Yash', true, now(), now()),
     (inst2_id, 'instructor', 'Skund', true, now(), now()),
     (inst3_id, 'instructor', 'Inderjit', true, now(), now()),

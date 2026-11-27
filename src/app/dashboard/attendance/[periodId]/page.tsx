@@ -11,8 +11,10 @@ import {
   getAttendanceHistory,
   getPeriodAuditTrail,
 } from '@/app/actions/attendance'
+import { getWheelPool } from '@/app/actions/wheel'
 import { useToast } from '@/components/ui/ToastProvider'
 import { Modal } from '@/components/ui/Modal'
+import { FortuneWheel } from '@/components/ui/FortuneWheel'
 import type { Student } from '@/lib/types/database'
 
 interface PeriodDetail {
@@ -88,6 +90,12 @@ export default function AttendancePage() {
   const [periodAuditOpen, setPeriodAuditOpen] = useState(false)
   const [periodAuditLogs, setPeriodAuditLogs] = useState<any[]>([])
   const [periodAuditLoading, setPeriodAuditLoading] = useState(false)
+
+  // Fortune Wheel
+  const [wheelOpen, setWheelOpen] = useState(false)
+  const [wheelPool, setWheelPool] = useState<{ id: number; name: string; roll_number: string }[]>([])
+  const [wheelWeights, setWheelWeights] = useState<number[]>([])
+  const [wheelLoading, setWheelLoading] = useState(false)
 
   // Navigate back to overview preserving the opened period's date
   const handleBack = () => {
@@ -330,6 +338,32 @@ export default function AttendancePage() {
       showToast('Unable to load period audit history', 'error')
     } finally {
       setPeriodAuditLoading(false)
+    }
+  }
+
+  const openWheel = async () => {
+    if (!submitted) {
+      showToast('Please submit attendance first before spinning the wheel', 'error')
+      return
+    }
+    setWheelLoading(true)
+    try {
+      const result = await getWheelPool(periodId)
+      if ('error' in result) {
+        showToast(result.error ?? 'Unknown error', 'error')
+        return
+      }
+      if (!result.pool || result.pool.length < 2) {
+        showToast('At least 2 students must be present to spin the wheel', 'error')
+        return
+      }
+      setWheelPool(result.pool)
+      setWheelWeights(result.weights ?? [])
+      setWheelOpen(true)
+    } catch {
+      showToast('Unable to load wheel data', 'error')
+    } finally {
+      setWheelLoading(false)
     }
   }
 
@@ -688,6 +722,22 @@ export default function AttendancePage() {
                   <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3" />
                 </svg>
                 Export CSV
+              </button>
+              <button
+                onClick={openWheel}
+                disabled={wheelLoading}
+                className="btn btn-sm btn-has-leading-icon flex items-center gap-1.5 whitespace-nowrap bg-gradient-to-r from-[#7c3aed] to-[#db2777] text-white hover:opacity-90 border-0 shadow-sm"
+                title="Spin the Fortune Wheel to pick a present student"
+              >
+                {wheelLoading ? (
+                  <svg className="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none">
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+                  </svg>
+                ) : (
+                  <span className="text-base leading-none">🎡</span>
+                )}
+                Spin the Wheel
               </button>
             </div>
           ) : (
@@ -1221,6 +1271,16 @@ export default function AttendancePage() {
           )}
         </div>
       </Modal>
+
+      {/* Fortune Wheel — full-screen overlay */}
+      {wheelOpen && (
+        <FortuneWheel
+          periodId={periodId}
+          presentStudents={wheelPool}
+          weights={wheelWeights}
+          onClose={() => setWheelOpen(false)}
+        />
+      )}
     </div>
   )
 }
