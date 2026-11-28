@@ -422,7 +422,7 @@ function readSettings(): { mode: FairnessMode; sound: boolean; duration: number 
   }
 }
 
-type AudioBundle = { ctx: AudioContext; noise: AudioBuffer }
+type AudioBundle = { ctx: AudioContext; noise: AudioBuffer; winnerBuffer: AudioBuffer | null }
 
 function ensureAudioCtx(ref: { current: AudioBundle | null }) {
   if (!ref.current) {
@@ -433,7 +433,13 @@ function ensureAudioCtx(ref: { current: AudioBundle | null }) {
       const noise = ctx.createBuffer(1, len, ctx.sampleRate)
       const d = noise.getChannelData(0)
       for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3)
-      ref.current = { ctx, noise }
+      ref.current = { ctx, noise, winnerBuffer: null }
+      // Pre-fetch and decode the winner MP3 so it's ready by first reveal
+      fetch('/sounds/fahhhhh.mp3')
+        .then(r => r.arrayBuffer())
+        .then(ab => ctx.decodeAudioData(ab))
+        .then(buf => { if (ref.current) ref.current.winnerBuffer = buf })
+        .catch(() => { /* graceful – falls back to chime */ })
     } catch {
       return null
     }
@@ -685,7 +691,17 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
     celebrateUntilRef.current = now + 2600
     window.setTimeout(() => {
       setShowWinnerPopup(true)
-      playChimeSound(audioRef, soundRef.current)
+      // Play the winner reveal sound: MP3 track if loaded, chime as fallback
+      if (soundRef.current && audioRef.current?.winnerBuffer) {
+        try {
+          const src = audioRef.current.ctx.createBufferSource()
+          src.buffer = audioRef.current.winnerBuffer
+          src.connect(audioRef.current.ctx.destination)
+          src.start()
+        } catch { /* ignore */ }
+      } else {
+        playChimeSound(audioRef, soundRef.current)
+      }
     }, 450)
   }, [])
 
