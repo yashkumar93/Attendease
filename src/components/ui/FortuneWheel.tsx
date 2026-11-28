@@ -203,7 +203,7 @@ function drawBase(canvas: HTMLCanvasElement | null, D: number, scale: number) {
 }
 
 // ── Rotating layer: panels, brass dividers, roll numbers, pegs, hub collar ───
-function drawRotor(canvas: HTMLCanvasElement | null, D: number, scale: number, pool: WheelStudent[]) {
+function drawRotor(canvas: HTMLCanvasElement | null, D: number, scale: number, pool: WheelStudent[], labelMode: LabelMode) {
   const ctx = setupCanvas(canvas, D, D, scale)
   if (!ctx) return
   const R = D / 2, c = R
@@ -261,13 +261,21 @@ function drawRotor(canvas: HTMLCanvasElement | null, D: number, scale: number, p
     }
   }
 
-  // Roll numbers — one uniform size, reading outward, ending near the rim
+  // Labels — one uniform size, reading outward, ending near the rim.
+  // Label is either the roll number or the student's first name, depending on labelMode.
+  const getLabel = (st: WheelStudent) => {
+    if (labelMode !== 'firstName') return st.roll_number
+    const parts = st.name.trim().split(/\s+/).filter(Boolean)
+    // Skip leading "MD" / "MD." prefix so the second name is shown instead
+    if (parts.length > 1 && /^md\.?$/i.test(parts[0])) return parts[1]
+    return parts[0] ?? st.roll_number
+  }
   const chord = (r: number) => 2 * r * Math.sin(Math.min(s, Math.PI) / 2)
   let fs = Math.min(0.105 * R, 0.68 * chord(0.68 * R))
   ctx.font = `700 ${fs}px ${FONT}`
   const maxLen = 0.42 * R
   let widest = 0
-  for (const st of pool) widest = Math.max(widest, ctx.measureText(st.roll_number).width)
+  for (const st of pool) widest = Math.max(widest, ctx.measureText(getLabel(st)).width)
   if (widest > maxLen) fs *= maxLen / widest
   ctx.font = `700 ${fs}px ${FONT}`
   ctx.textAlign = 'right'
@@ -280,7 +288,7 @@ function drawRotor(canvas: HTMLCanvasElement | null, D: number, scale: number, p
     ctx.shadowColor = dark ? 'rgba(255,255,255,0.28)' : 'rgba(0,0,0,0.45)'
     ctx.shadowBlur = fs * 0.14 * scale
     ctx.fillStyle = dark ? '#1d1d1f' : '#ffffff'
-    ctx.fillText(pool[i].roll_number, G.textEnd * R, fs * 0.04)
+    ctx.fillText(getLabel(pool[i]), G.textEnd * R, fs * 0.04)
     ctx.restore()
   }
 
@@ -405,8 +413,10 @@ function wedgePath(a0: number, a1: number, r: number) {
   return `M0 0 L${f(r * Math.cos(a0))} ${f(r * Math.sin(a0))} A${r} ${r} 0 ${large} 1 ${f(r * Math.cos(a1))} ${f(r * Math.sin(a1))} Z`
 }
 
-function readSettings(): { mode: FairnessMode; sound: boolean; duration: number } {
-  const fallback = { mode: 'smart' as FairnessMode, sound: true, duration: 4500 }
+type LabelMode = 'roll' | 'firstName'
+
+function readSettings(): { mode: FairnessMode; sound: boolean; duration: number; labelMode: LabelMode } {
+  const fallback = { mode: 'smart' as FairnessMode, sound: true, duration: 4500, labelMode: 'roll' as LabelMode }
   if (typeof window === 'undefined') return fallback
   try {
     const raw = window.localStorage.getItem('fw-settings')
@@ -416,6 +426,7 @@ function readSettings(): { mode: FairnessMode; sound: boolean; duration: number 
       mode: ['smart', 'random', 'roundrobin'].includes(p.mode) ? p.mode : fallback.mode,
       sound: typeof p.sound === 'boolean' ? p.sound : fallback.sound,
       duration: typeof p.duration === 'number' ? Math.min(10000, Math.max(3000, p.duration)) : fallback.duration,
+      labelMode: p.labelMode === 'firstName' ? 'firstName' : 'roll',
     }
   } catch {
     return fallback
@@ -548,6 +559,7 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
   const [fairnessMode, setFairnessMode] = useState<FairnessMode>(initial.mode)
   const [soundOn, setSoundOn] = useState(initial.sound)
   const [spinDuration, setSpinDuration] = useState(initial.duration)
+  const [labelMode, setLabelMode] = useState<LabelMode>(initial.labelMode)
   const [showSettings, setShowSettings] = useState(false)
   const [reducedMotion, setReducedMotion] = useState(() =>
     typeof window !== 'undefined' ? window.matchMedia('(prefers-reduced-motion: reduce)').matches : false
@@ -634,9 +646,9 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
   // ── Persist settings ────────────────────────────────────────────────────────
   useEffect(() => {
     try {
-      window.localStorage.setItem('fw-settings', JSON.stringify({ mode: fairnessMode, sound: soundOn, duration: spinDuration }))
+      window.localStorage.setItem('fw-settings', JSON.stringify({ mode: fairnessMode, sound: soundOn, duration: spinDuration, labelMode }))
     } catch { /* ignore */ }
-  }, [fairnessMode, soundOn, spinDuration])
+  }, [fairnessMode, soundOn, spinDuration, labelMode])
 
   // ── Reduced motion / fullscreen / fonts ─────────────────────────────────────
   useEffect(() => {
@@ -865,13 +877,13 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
     if (!D) return
     const dpr = window.devicePixelRatio || 1
     const scale = Math.min(dpr * (dpr < 2 ? 1.25 : 1), 2600 / D)
-    drawRotor(rotorCanvasRef.current, D, scale, activePool)
+    drawRotor(rotorCanvasRef.current, D, scale, activePool, labelMode)
     segRef.current = TAU / Math.max(1, activePool.length)
     lastTickIdxRef.current = Math.floor(angleRef.current / segRef.current)
     if (rotorRef.current) rotorRef.current.style.transform = `rotate(${angleRef.current}rad)`
     ensureLoop()
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [D, poolKey, fontsReady])
+  }, [D, poolKey, fontsReady, labelMode])
 
   // ── Build final session payload (called once when session ends) ────────────
   const buildSessionPayload = useCallback((): SaveWheelSessionPayload => {
@@ -1615,6 +1627,33 @@ export function FortuneWheel({ periodId, presentStudents, weights, onClose }: Wh
                 aria-label="Sound"
                 onClick={() => setSoundOn(v => !v)}
               />
+            </div>
+
+            <div className="fw-divider" />
+
+            <div className="fw-block">
+              <p className="fw-label">Wheel labels</p>
+              <div className="fw-seg" role="radiogroup" aria-label="Label mode">
+                <button
+                  role="radio"
+                  aria-checked={labelMode === 'roll'}
+                  onClick={() => setLabelMode('roll')}
+                >
+                  Roll no.
+                </button>
+                <button
+                  role="radio"
+                  aria-checked={labelMode === 'firstName'}
+                  onClick={() => setLabelMode('firstName')}
+                >
+                  First name
+                </button>
+              </div>
+              <p className="fw-help">
+                {labelMode === 'firstName'
+                  ? 'Each segment shows the student\'s first name. Font auto-fits to the slice.'
+                  : 'Each segment shows the roll number.'}
+              </p>
             </div>
 
             <p className="fw-foot">

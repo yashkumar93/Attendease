@@ -78,6 +78,7 @@ const btnScrape = $('btn-scrape');
 const btnSubmit = $('btn-submit');
 const btnDone = $('btn-done');
 const btnViewAttendease = $('btn-view-attendease');
+const btnSpinWheel = $('btn-spin-wheel');
 
 const btnToggleSettings = $('btn-toggle-settings');
 const btnCloseSettings = $('btn-close-settings');
@@ -857,6 +858,7 @@ btnSubmit.addEventListener('click', async () => {
   state.lastPeriodId = submittedData.periodId;
   hideStatus();
   showStep(stepResults);
+  enableSpinWheel(submittedData.periodId);
 
   $('result-present').textContent = submittedData.presentCount;
   $('result-absent').textContent = submittedData.absentCount;
@@ -904,6 +906,22 @@ btnSubmit.addEventListener('click', async () => {
 });
 
 // ── Results Actions ───────────────────────────────────────────────
+
+// Enable Spin the Wheel button once a periodId is known
+function enableSpinWheel(periodId) {
+  if (!btnSpinWheel) return;
+  if (periodId) {
+    btnSpinWheel.disabled = false;
+  }
+}
+
+btnSpinWheel?.addEventListener('click', () => {
+  const periodId = state.lastPeriodId;
+  if (!periodId) return;
+  const url = `${state.apiBase}/dashboard/wheel/${periodId}`;
+  chrome.tabs.create({ url });
+});
+
 btnViewAttendease.addEventListener('click', () => {
   const url = state.lastPeriodId
     ? `${state.apiBase}/dashboard/attendance/${state.lastPeriodId}`

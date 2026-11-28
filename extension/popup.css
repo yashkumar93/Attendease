@@ -569,6 +569,26 @@ label {
   border-color: var(--border-strong);
 }
 
+/* Fortune Wheel launch button — gradient purple/indigo */
+.btn-wheel {
+  background: linear-gradient(135deg, #6c3ef4 0%, #9b5cf6 100%);
+  color: #fff;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  box-shadow: 0 2px 8px rgba(108, 62, 244, 0.35);
+}
+
+.btn-wheel:hover:not(:disabled) {
+  background: linear-gradient(135deg, #5a2de0 0%, #8b4cf6 100%);
+  box-shadow: 0 4px 14px rgba(108, 62, 244, 0.5);
+}
+
+.btn-wheel:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
 .spinner {
   width: 14px;
   height: 14px;
